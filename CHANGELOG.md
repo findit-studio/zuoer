@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-28
+
+### Added
+
+- Zero-allocation streaming and collection APIs (#11):
+  - `detect_speech_with_into<B, C>` appends detected `SpeechSegment`s into any
+    caller-supplied `Extend<SpeechSegment>` sink (such as a reused `Vec` or
+    `packvec::VecMut`) without allocating a fresh vector per call.
+  - `RunSegmenter::push_probabilities_with` delivers completed `Run`s directly
+    to a closure without buffering them in the internal pending `VecDeque`.
+  - `RunSegmenter::drain_pending` yields all queued `Run`s via a draining
+    iterator.
+- Optional `packvec` feature (off by default, `packvec` `0.3`) enabling
+  `detect_speech_with_thin`, which returns a single-word reference-counted
+  `packvec::ThinVec<SpeechSegment>` with `O(1)` cloning (#11).
+
+### Changed
+
+- MSRV moves from Rust `1.88` to `1.101` (#11).
+- `LICENSE-MIT` copyright holder updated to `findit-studio Developers` (#5).
+
 ## [0.3.2] - 2026-09-12
 
 ### Added
