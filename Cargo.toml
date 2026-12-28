@@ -2,7 +2,7 @@
 name = "zuoer"
 version = "0.3.2"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.101"
 repository = "https://github.com/findit-studio/zuoer"
 homepage = "https://github.com/findit-studio/zuoer"
 documentation = "https://docs.rs/zuoer"
@@ -29,6 +29,10 @@ default = []
 # than raw nanos), and both types carry `deny_unknown_fields`. Off by
 # default.
 serde = ["dep:serde", "dep:humantime-serde"]
+# Enable `detect_speech_with_thin`, returning a single-word reference-counted
+# `packvec::ThinVec<SpeechSegment>` with O(1) cross-thread cloning. Off by
+# default.
+packvec = ["dep:packvec"]
 
 [dependencies]
 thiserror = "2"
@@ -36,6 +40,7 @@ humantime = "2"
 
 serde = { version = "1", optional = true, features = ["derive"] }
 humantime-serde = { version = "1", optional = true }
+packvec = { version = "0.3", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 serde_json = "1"
@@ -52,5 +57,6 @@ single_use_lifetimes = "warn"
 # the `#[cfg_attr(not(tarpaulin), inline(always))]` hints are recognized.
 unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(all_tests)',
+  'cfg(docsrs)',
   'cfg(tarpaulin)',
 ] }
