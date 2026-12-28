@@ -72,8 +72,12 @@
 //! the backend over incoming PCM to obtain frame probabilities, hands them
 //! to [`RunSegmenter::push_probabilities`] (which buffers closed runs),
 //! and drains them in order with [`RunSegmenter::pop_pending`] /
-//! [`RunSegmenter::finish`]. This is the sans-I/O plumbing the backend
-//! crates build their probability feeders on top of.
+//! [`RunSegmenter::drain_pending`] / [`RunSegmenter::finish`], or delivers
+//! closed runs directly to a callback without touching the pending queue
+//! via [`RunSegmenter::push_probabilities_with`]. For one-shot offline
+//! detection into a caller-owned sink without allocating a fresh `Vec`,
+//! use [`detect_speech_with_into`]. This is the sans-I/O plumbing the
+//! backend crates build their probability feeders on top of.
 //!
 //! # Feature flags
 //!
@@ -81,6 +85,9 @@
 //!   [`SampleRate`] (`Duration` fields via `humantime-serde`), with
 //!   `deny_unknown_fields` so a misspelled key in a JSON/YAML/TOML profile
 //!   is refused rather than silently ignored.
+//! - `packvec` — enable `detect_speech_with_thin`, returning a single-word
+//!   reference-counted `packvec::ThinVec<SpeechSegment>` with `O(1)`
+//!   cross-thread cloning.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(docsrs, allow(unused_attributes))]
 #![deny(missing_docs)]
@@ -93,7 +100,12 @@ mod options;
 mod run;
 
 pub use backend::VadBackend;
-pub use detector::{SpeechDetector, SpeechSegment, SpeechSegmenter, detect_speech_with};
+#[cfg(feature = "packvec")]
+#[cfg_attr(docsrs, doc(cfg(feature = "packvec")))]
+pub use detector::detect_speech_with_thin;
+pub use detector::{
+  SpeechDetector, SpeechSegment, SpeechSegmenter, detect_speech_with, detect_speech_with_into,
+};
 pub use error::{Error, Result};
 pub use options::{RunOptions, SampleRate, SpeechOptions};
 pub use run::{Run, RunSegmenter};

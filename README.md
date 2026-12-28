@@ -122,7 +122,10 @@ let segments = detect_speech_with(&mut backend, &audio, SpeechOptions::default()
 ```
 
 For streaming, feed frame probabilities to `SpeechSegmenter::push_probabilities`
-and drain closed segments with `pop_pending` (and `finish` at end-of-stream).
+and drain closed segments with `pop_pending` or `drain_pending` (and `finish` at
+end-of-stream), or deliver closed segments directly via
+`SpeechSegmenter::push_probabilities_with` without queuing. For one-shot
+detection into a reusable buffer or custom sink, use `detect_speech_with_into`.
 
 ### The neutral core, without audio
 
@@ -174,6 +177,9 @@ assert!(dog_bark.finish().is_none());
   deserialization aliases. Both types carry `deny_unknown_fields`, so a
   misspelled key in a JSON/YAML/TOML profile is refused rather than
   silently ignored.
+- `packvec` — enable `detect_speech_with_thin`, returning a single-word
+  reference-counted `packvec::ThinVec<SpeechSegment>` with `O(1)`
+  cross-thread cloning (off by default).
 
 ## Consumers
 

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{VecDeque, vec_deque};
 
 use crate::options::{RunOptions, SampleRate};
 
@@ -584,18 +584,45 @@ impl RunSegmenter {
   /// [`push_probability`](Self::push_probability) in turn; every run it
   /// closes is appended to the internal pending queue rather than
   /// returned. Drain the queue one run at a time with
-  /// [`pop_pending`](Self::pop_pending) (or, at end-of-stream,
-  /// [`finish`](Self::finish)).
+  /// [`pop_pending`](Self::pop_pending), all at once with
+  /// [`drain_pending`](Self::drain_pending) (or, at end-of-stream,
+  /// [`finish`](Self::finish)). To deliver closed runs directly to a
+  /// callback without allocating in the pending queue, use
+  /// [`push_probabilities_with`](Self::push_probabilities_with).
   ///
   /// This is the sans-I/O seam a streaming backend driver builds on: run
   /// the backend over the incoming PCM to obtain the frame probabilities,
-  /// hand them here, then pop the closed runs. Passing an empty slice
-  /// buffers nothing — a pure drain point when paired with
-  /// [`pop_pending`](Self::pop_pending).
+  /// hand them here, then pop or drain the closed runs. Passing an empty
+  /// slice buffers nothing — a pure drain point when paired with
+  /// [`pop_pending`](Self::pop_pending) or
+  /// [`drain_pending`](Self::drain_pending).
   pub fn push_probabilities(&mut self, probabilities: &[f32]) {
     for &probability in probabilities {
       if let Some(run) = self.push_probability(probability) {
         self.pending_segments.push_back(run);
+      }
+    }
+  }
+
+  /// Feed a sequence of frame probabilities and deliver each closed run
+  /// directly to `on_run` without buffering in the pending queue.
+  ///
+  /// Each probability is fed through
+  /// [`push_probability`](Self::push_probability) in turn; every run it
+  /// closes is passed immediately to `on_run`, leaving
+  /// [`pending_segment_count`](Self::pending_segment_count) untouched and
+  /// avoiding any heap allocation in the internal pending queue.
+  ///
+  /// Call [`finish`](Self::finish) at end-of-stream to flush any trailing
+  /// open run.
+  #[inline]
+  pub fn push_probabilities_with<F>(&mut self, probabilities: &[f32], mut on_run: F)
+  where
+    F: FnMut(Run),
+  {
+    for &probability in probabilities {
+      if let Some(run) = self.push_probability(probability) {
+        on_run(run);
       }
     }
   }
@@ -606,6 +633,19 @@ impl RunSegmenter {
   #[cfg_attr(not(tarpaulin), inline(always))]
   pub fn pop_pending(&mut self) -> Option<Run> {
     self.pending_segments.pop_front()
+  }
+
+  /// Drain all buffered runs closed by
+  /// [`push_probabilities`](Self::push_probabilities), in chronological
+  /// order.
+  ///
+  /// The returned iterator yields the same runs as repeated
+  /// [`pop_pending`](Self::pop_pending) calls in one pass. Dropping the
+  /// iterator early still removes any remaining queued runs, matching
+  /// [`VecDeque::drain`].
+  #[cfg_attr(not(tarpaulin), inline(always))]
+  pub fn drain_pending(&mut self) -> vec_deque::Drain<'_, Run> {
+    self.pending_segments.drain(..)
   }
 
   /// Compute the trailing open run (if any) without resetting.
@@ -1500,5 +1540,124 @@ mod tests {
         &format!("{name} continuation mean"),
       );
     }
+  }
+
+  #[test]
+  fn push_probabilities_with_delivers_runs_without_buffering() {
+    let mut probabilities = vec![0.9, 0.8];
+    probabilities.extend([0.0; 5]);
+    probabilities.extend([0.7, 0.95, 0.85]);
+    probabilities.extend([0.0; 5]);
+    probabilities.extend([0.9, 0.9]);
+
+    let mut reference = RunSegmenter::new(open_options());
+    let expected = collect(&mut reference, &probabilities);
+    assert_eq!(expected.len(), 3);
+
+    let mut segmenter = RunSegmenter::new(open_options());
+    let mut empty_calls = 0usize;
+    segmenter.push_probabilities_with(&[], |_| empty_calls += 1);
+    assert_eq!(empty_calls, 0);
+    assert_eq!(segmenter.pending_segment_count(), 0);
+    assert_eq!(segmenter.pending_segments.capacity(), 0);
+
+    let mut emitted = Vec::new();
+    segmenter.push_probabilities_with(&probabilities, |run| emitted.push(run));
+    assert_eq!(emitted.len(), 2);
+    assert_eq!(segmenter.pending_segment_count(), 0);
+    assert_eq!(
+      segmenter.pending_segments.capacity(),
+      0,
+      "push_probabilities_with must not allocate in the pending queue"
+    );
+
+    let trailing = segmenter.finish().expect("trailing open run");
+    emitted.push(trailing);
+    assert!(segmenter.finish().is_none());
+    assert_eq!(emitted, expected);
+  }
+
+  #[test]
+  fn push_probabilities_with_delivers_force_split_and_close_in_order() {
+    let options = open_options().with_max_run_duration(Duration::from_millis(256));
+    let mut probabilities = vec![0.6; 8];
+    probabilities.extend([1.0; 2]);
+    probabilities.extend([0.0; 5]);
+
+    let mut reference = RunSegmenter::new(options.clone());
+    let expected = collect(&mut reference, &probabilities);
+    assert_eq!(expected.len(), 2);
+    assert_eq!(expected[0].start_sample(), 0);
+    assert_eq!(expected[0].end_sample(), 8 * HOP);
+    assert_eq!(expected[1].start_sample(), 8 * HOP);
+    assert_eq!(expected[1].end_sample(), 10 * HOP);
+
+    let mut segmenter = RunSegmenter::new(options);
+    let mut emitted = Vec::new();
+    segmenter.push_probabilities_with(&probabilities, |run| emitted.push(run));
+    assert_eq!(emitted, expected);
+    assert_eq!(segmenter.pending_segment_count(), 0);
+    assert_eq!(segmenter.pending_segments.capacity(), 0);
+    assert!(segmenter.finish().is_none());
+  }
+
+  #[test]
+  fn drain_pending_yields_all_queued_runs_in_order() {
+    let mut probabilities = vec![0.9, 0.8];
+    probabilities.extend([0.0; 5]);
+    probabilities.extend([0.7, 0.95, 0.85]);
+    probabilities.extend([0.0; 5]);
+    probabilities.extend([0.9, 0.9]);
+
+    let mut reference = RunSegmenter::new(open_options());
+    let expected = collect(&mut reference, &probabilities);
+    assert_eq!(expected.len(), 3);
+
+    let mut segmenter = RunSegmenter::new(open_options());
+    assert_eq!(segmenter.drain_pending().len(), 0);
+
+    segmenter.push_probabilities(&probabilities);
+    assert_eq!(segmenter.pending_segment_count(), 2);
+
+    let drain = segmenter.drain_pending();
+    assert_eq!(drain.len(), 2);
+    let mut drained: Vec<Run> = drain.collect();
+    assert_eq!(segmenter.pending_segment_count(), 0);
+    assert!(segmenter.pop_pending().is_none());
+    assert!(segmenter.drain_pending().next().is_none());
+
+    let trailing = segmenter.finish().expect("trailing open run");
+    drained.push(trailing);
+    assert!(segmenter.finish().is_none());
+    assert_eq!(drained, expected);
+  }
+
+  #[test]
+  fn drain_pending_supports_double_ended_and_early_drop_clears_queue() {
+    let mut probabilities = vec![0.9, 0.8];
+    probabilities.extend([0.0; 5]);
+    probabilities.extend([0.7, 0.95, 0.85]);
+    probabilities.extend([0.0; 5]);
+
+    let mut segmenter = RunSegmenter::new(open_options());
+    segmenter.push_probabilities(&probabilities);
+    let expected: Vec<Run> = segmenter.drain_pending().collect();
+    assert_eq!(expected.len(), 2);
+
+    segmenter.reset();
+    segmenter.push_probabilities(&probabilities);
+    let reversed: Vec<Run> = segmenter.drain_pending().rev().collect();
+    assert_eq!(reversed, vec![expected[1], expected[0]]);
+    assert_eq!(segmenter.pending_segment_count(), 0);
+
+    segmenter.reset();
+    segmenter.push_probabilities(&probabilities);
+    {
+      let mut drain = segmenter.drain_pending();
+      assert_eq!(drain.len(), 2);
+      assert_eq!(drain.next(), Some(expected[0]));
+    }
+    assert_eq!(segmenter.pending_segment_count(), 0);
+    assert!(segmenter.pop_pending().is_none());
   }
 }

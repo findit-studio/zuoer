@@ -38,6 +38,9 @@ pub type SpeechDetector = SpeechSegmenter;
 /// [`reset`](VadBackend::reset): pass a freshly constructed or reset
 /// backend to start a new stream.
 ///
+/// To reuse an existing buffer or write directly into a custom sink
+/// without allocating a fresh `Vec`, use [`detect_speech_with_into`].
+///
 /// # Sample rate
 ///
 /// The backend is authoritative for its own stream: the segmenter's
@@ -60,6 +63,52 @@ pub fn detect_speech_with<B: VadBackend>(
   samples: &[f32],
   options: SpeechOptions,
 ) -> Result<Vec<SpeechSegment>> {
+  let mut segments = Vec::new();
+  detect_speech_with_into(backend, samples, options, &mut segments)?;
+  Ok(segments)
+}
+
+/// One-shot offline speech detection over any [`VadBackend`], appending
+/// emitted segments directly into a caller-owned sink.
+///
+/// Runs the same pipeline as [`detect_speech_with`] — feeding `samples` to
+/// [`push`](VadBackend::push), then [`finish`](VadBackend::finish), and
+/// segmenting every emitted probability through a [`SpeechSegmenter`] —
+/// without allocating a fresh output `Vec`. Callers can pass a reusable
+/// `Vec<SpeechSegment>` (cleared between streams), a `packvec::VecMut`, or
+/// any custom [`Extend<SpeechSegment>`](Extend) sink.
+///
+/// Existing elements in `out` are preserved; newly detected segments are
+/// appended in chronological order. If the backend returns an error
+/// mid-stream, any segments closed before the failure remain in `out`.
+///
+/// # Sample rate
+///
+/// The backend is authoritative for its own stream: the segmenter's
+/// duration thresholds and emitted [`SpeechSegment`] stamps are taken
+/// from [`backend.sample_rate()`](VadBackend::sample_rate), overriding
+/// whatever `sample_rate` the passed `options` carried. Configure the
+/// rate on the backend, not on `options`, when driving this helper.
+///
+/// # Errors
+///
+/// Returns the backend's error, bridged into [`Error`](crate::Error), if
+/// any inference fails.
+///
+/// # Panics
+///
+/// Panics if the backend reports a zero
+/// [`frame_hop`](VadBackend::frame_hop).
+pub fn detect_speech_with_into<B, C>(
+  backend: &mut B,
+  samples: &[f32],
+  options: SpeechOptions,
+  out: &mut C,
+) -> Result<()>
+where
+  B: VadBackend,
+  C: Extend<SpeechSegment>,
+{
   let hop = backend.frame_hop();
   assert!(hop != 0, "VadBackend::frame_hop() must be non-zero");
   let mut segmenter = SpeechSegmenter::new(options);
@@ -69,33 +118,70 @@ pub fn detect_speech_with<B: VadBackend>(
   // that rate's model chunk, so re-apply the backend's hop afterward.
   segmenter.set_sample_rate(backend.sample_rate());
   segmenter.set_frame_hop(hop);
-  let mut segments = Vec::new();
 
   // The backend owns input windowing and its end-of-stream policy; drive
   // `push` then `finish`, segmenting each emitted probability through the
   // sink. The sink form keeps a streaming backend's hot path
   // allocation-free — no intermediate probability buffer. The two inline
   // closures are separate so each releases its borrow of `segmenter` /
-  // `segments` before the trailing `segmenter.finish()`.
+  // `out` before the trailing `segmenter.finish()`.
   backend
     .push(samples, &mut |probability| {
       if let Some(segment) = segmenter.push_probability(probability) {
-        segments.push(segment);
+        out.extend(std::iter::once(segment));
       }
     })
     .map_err(Into::into)?;
   backend
     .finish(&mut |probability| {
       if let Some(segment) = segmenter.push_probability(probability) {
-        segments.push(segment);
+        out.extend(std::iter::once(segment));
       }
     })
     .map_err(Into::into)?;
 
   if let Some(segment) = segmenter.finish() {
-    segments.push(segment);
+    out.extend(std::iter::once(segment));
   }
-  Ok(segments)
+  Ok(())
+}
+
+/// One-shot offline speech detection over any [`VadBackend`], returning a
+/// single-word reference-counted
+/// [`packvec::ThinVec<SpeechSegment>`](packvec::ThinVec).
+///
+/// Runs the exact same pipeline as [`detect_speech_with`] and packs the
+/// emitted segments into a compact [`packvec::ThinVec`]:
+///
+/// - When no speech is detected, returns an empty `ThinVec` with no heap
+///   allocation.
+/// - When non-empty, stores the reference count, length, and segments in a
+///   single heap block so cross-thread [`Clone`] is `O(1)`.
+///
+/// # Sample rate
+///
+/// As with [`detect_speech_with`], the backend's
+/// [`sample_rate`](VadBackend::sample_rate) is authoritative and overrides
+/// whatever rate `options` carried.
+///
+/// # Errors
+///
+/// Returns the backend's error, bridged into [`Error`](crate::Error), if
+/// any inference fails.
+///
+/// # Panics
+///
+/// Panics if the backend reports a zero
+/// [`frame_hop`](VadBackend::frame_hop).
+#[cfg(feature = "packvec")]
+#[cfg_attr(docsrs, doc(cfg(feature = "packvec")))]
+pub fn detect_speech_with_thin<B: VadBackend>(
+  backend: &mut B,
+  samples: &[f32],
+  options: SpeechOptions,
+) -> Result<packvec::ThinVec<SpeechSegment>> {
+  let segments = detect_speech_with(backend, samples, options)?;
+  Ok(packvec::ThinVec::from(segments))
 }
 
 #[cfg(test)]
@@ -104,7 +190,9 @@ mod tests {
 
   use crate::{SampleRate, SpeechOptions, VadBackend};
 
-  use super::{SpeechSegment, SpeechSegmenter, detect_speech_with};
+  #[cfg(feature = "packvec")]
+  use super::detect_speech_with_thin;
+  use super::{SpeechSegment, SpeechSegmenter, detect_speech_with, detect_speech_with_into};
 
   fn frame_count(duration_ms: u32, sample_rate: SampleRate) -> usize {
     let frame_ms = (sample_rate.chunk_samples() as u32 * 1_000) / sample_rate.hz();
@@ -782,5 +870,197 @@ mod tests {
       backend.cursor, 1,
       "500 samples must emit exactly one window; the 340-sample tail is snipped, not padded"
     );
+  }
+
+  fn multi_segment_probabilities() -> Vec<f32> {
+    let mut probabilities = vec![0.9; 30];
+    probabilities.extend([0.0; 5]);
+    probabilities.extend([0.85; 30]);
+    probabilities.extend([0.0; 5]);
+    probabilities.extend([0.95; 20]);
+    probabilities
+  }
+
+  #[test]
+  fn detect_speech_with_into_matches_detect_speech_with_and_reuses_buffer() {
+    let probabilities = multi_segment_probabilities();
+    let samples = vec![0.0_f32; probabilities.len() * 512];
+
+    let mut reference_backend = MockBackend::silero_like(512, probabilities.clone());
+    let expected = detect_speech_with(&mut reference_backend, &samples, SpeechOptions::default())
+      .expect("detect");
+    assert_eq!(expected.len(), 3);
+
+    let mut backend = MockBackend::silero_like(512, probabilities);
+    let mut out = Vec::with_capacity(8);
+    let initial_ptr = out.as_ptr();
+    let initial_cap = out.capacity();
+
+    detect_speech_with_into(&mut backend, &samples, SpeechOptions::default(), &mut out)
+      .expect("detect_into");
+    assert_eq!(out, expected);
+    assert_eq!(out.as_ptr(), initial_ptr);
+    assert_eq!(out.capacity(), initial_cap);
+
+    // Clearing and reusing keeps the exact same backing allocation.
+    out.clear();
+    backend.reset();
+    detect_speech_with_into(&mut backend, &samples, SpeechOptions::default(), &mut out)
+      .expect("detect_into reuse");
+    assert_eq!(out, expected);
+    assert_eq!(out.as_ptr(), initial_ptr);
+    assert_eq!(out.capacity(), initial_cap);
+
+    // Appending without clearing preserves existing entries.
+    backend.reset();
+    detect_speech_with_into(&mut backend, &samples, SpeechOptions::default(), &mut out)
+      .expect("detect_into append");
+    assert_eq!(out.len(), 6);
+    assert_eq!(&out[..3], expected.as_slice());
+    assert_eq!(&out[3..], expected.as_slice());
+    assert_eq!(out.as_ptr(), initial_ptr);
+    assert_eq!(out.capacity(), initial_cap);
+  }
+
+  #[test]
+  fn detect_speech_with_into_supports_custom_counting_sink() {
+    #[derive(Default)]
+    struct CountingSink {
+      count: usize,
+      total_samples: u64,
+    }
+
+    impl Extend<SpeechSegment> for CountingSink {
+      fn extend<T: IntoIterator<Item = SpeechSegment>>(&mut self, iter: T) {
+        for segment in iter {
+          self.count += 1;
+          self.total_samples += segment.sample_count();
+        }
+      }
+    }
+
+    let probabilities = multi_segment_probabilities();
+    let samples = vec![0.0_f32; probabilities.len() * 512];
+
+    let mut reference_backend = MockBackend::silero_like(512, probabilities.clone());
+    let expected = detect_speech_with(&mut reference_backend, &samples, SpeechOptions::default())
+      .expect("detect");
+
+    let mut backend = MockBackend::silero_like(512, probabilities);
+    let mut sink = CountingSink::default();
+    detect_speech_with_into(&mut backend, &samples, SpeechOptions::default(), &mut sink)
+      .expect("detect_into");
+    assert_eq!(sink.count, expected.len());
+    assert_eq!(
+      sink.total_samples,
+      expected
+        .iter()
+        .map(SpeechSegment::sample_count)
+        .sum::<u64>()
+    );
+
+    let mut empty_sink = CountingSink::default();
+    backend.reset();
+    detect_speech_with_into(&mut backend, &[], SpeechOptions::default(), &mut empty_sink)
+      .expect("detect_into empty");
+    assert_eq!(empty_sink.count, 0);
+    assert_eq!(empty_sink.total_samples, 0);
+  }
+
+  #[test]
+  fn detect_speech_with_into_propagates_backend_error() {
+    let mut backend = MockBackend::silero_like(4096, vec![0.9, 0.9, 0.9]).with_fail_at(1);
+    let samples = vec![0.0_f32; 3 * 4096];
+    let mut out = Vec::new();
+    let error = detect_speech_with_into(&mut backend, &samples, SpeechOptions::default(), &mut out)
+      .expect_err("backend failure must propagate");
+    assert!(matches!(error, crate::Error::Backend(_)));
+    assert_eq!(error.to_string(), "mock predict failure");
+  }
+
+  #[cfg(feature = "packvec")]
+  #[test]
+  fn detect_speech_with_into_works_with_packvec_vec_mut() {
+    let probabilities = multi_segment_probabilities();
+    let samples = vec![0.0_f32; probabilities.len() * 512];
+
+    let mut reference_backend = MockBackend::silero_like(512, probabilities.clone());
+    let expected = detect_speech_with(&mut reference_backend, &samples, SpeechOptions::default())
+      .expect("detect");
+
+    let mut backend = MockBackend::silero_like(512, probabilities);
+    let mut out = packvec::VecMut::<SpeechSegment>::new();
+    detect_speech_with_into(&mut backend, &samples, SpeechOptions::default(), &mut out)
+      .expect("detect_into packvec::VecMut");
+    assert_eq!(out.as_slice(), expected.as_slice());
+  }
+
+  #[cfg(feature = "packvec")]
+  #[test]
+  fn detect_speech_with_thin_empty_audio_returns_empty_thin_vec() {
+    let mut backend = MockBackend::silero_like(512, Vec::new());
+    let empty =
+      detect_speech_with_thin(&mut backend, &[], SpeechOptions::default()).expect("detect_thin");
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    assert_eq!(empty.strong_count(), 0);
+    let cloned = empty.clone();
+    assert!(packvec::ThinVec::ptr_eq(&empty, &cloned));
+
+    let mut silent_backend = MockBackend::silero_like(512, vec![0.0; 16]);
+    let silence = vec![0.0_f32; 16 * 512];
+    let silent = detect_speech_with_thin(&mut silent_backend, &silence, SpeechOptions::default())
+      .expect("detect_thin silence");
+    assert!(silent.is_empty());
+    assert_eq!(silent.strong_count(), 0);
+  }
+
+  #[cfg(feature = "packvec")]
+  #[test]
+  fn detect_speech_with_thin_matches_detect_speech_with_and_clones_in_o1() {
+    let probabilities = multi_segment_probabilities();
+    let samples = vec![0.0_f32; probabilities.len() * 512];
+
+    let mut reference_backend = MockBackend::silero_like(512, probabilities.clone());
+    let expected = detect_speech_with(&mut reference_backend, &samples, SpeechOptions::default())
+      .expect("detect");
+    assert_eq!(expected.len(), 3);
+
+    let mut backend = MockBackend::silero_like(512, probabilities);
+    let thin = detect_speech_with_thin(&mut backend, &samples, SpeechOptions::default())
+      .expect("detect_thin");
+    assert_eq!(thin.len(), expected.len());
+    assert_eq!(thin.as_slice(), expected.as_slice());
+    assert_eq!(thin, expected);
+    assert_eq!(thin.strong_count(), 1);
+
+    let cloned = thin.clone();
+    assert_eq!(thin.strong_count(), 2);
+    assert_eq!(cloned.strong_count(), 2);
+    assert!(packvec::ThinVec::ptr_eq(&thin, &cloned));
+    assert_eq!(thin.as_slice().as_ptr(), cloned.as_slice().as_ptr());
+    assert_eq!(cloned.as_slice(), expected.as_slice());
+
+    let returned = std::thread::spawn(move || {
+      assert_eq!(cloned.len(), 3);
+      cloned
+    })
+    .join()
+    .expect("worker thread");
+    assert!(packvec::ThinVec::ptr_eq(&thin, &returned));
+    assert_eq!(thin.as_slice().as_ptr(), returned.as_slice().as_ptr());
+    drop(returned);
+    assert_eq!(thin.strong_count(), 1);
+  }
+
+  #[cfg(feature = "packvec")]
+  #[test]
+  fn detect_speech_with_thin_propagates_backend_error() {
+    let mut backend = MockBackend::silero_like(4096, vec![0.9, 0.9, 0.9]).with_fail_at(1);
+    let samples = vec![0.0_f32; 3 * 4096];
+    let error = detect_speech_with_thin(&mut backend, &samples, SpeechOptions::default())
+      .expect_err("backend failure must propagate");
+    assert!(matches!(error, crate::Error::Backend(_)));
+    assert_eq!(error.to_string(), "mock predict failure");
   }
 }
