@@ -691,10 +691,14 @@ impl RunSegmenter {
   /// first feed the flushed frame's probability through
   /// [`push_probabilities`](Self::push_probabilities), then call this.
   pub fn finish(&mut self) -> Option<Run> {
-    if let Some(trailing) = self.take_trailing() {
+    let trailing = self.take_trailing();
+    self.clear_run_memory();
+    if self.pending_segments.is_empty() {
+      return trailing;
+    }
+    if let Some(trailing) = trailing {
       self.pending_segments.push_back(trailing);
     }
-    self.clear_run_memory();
     self.pending_segments.pop_front()
   }
 
@@ -1572,6 +1576,11 @@ mod tests {
     );
 
     let trailing = segmenter.finish().expect("trailing open run");
+    assert_eq!(
+      segmenter.pending_segments.capacity(),
+      0,
+      "finish must not allocate in pending_segments when the queue is empty"
+    );
     emitted.push(trailing);
     assert!(segmenter.finish().is_none());
     assert_eq!(emitted, expected);
